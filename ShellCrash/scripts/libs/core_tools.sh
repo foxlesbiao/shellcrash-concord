@@ -54,9 +54,13 @@ core_check(){
     # 按二进制的实际能力判定内核类型，不依赖配置里的 $crashcore——
     # 配置可能与实际内核不符（例如首次安装的兜底值是 meta，而下载的却是 concord）。
     if "$TMPDIR"/core_new run -h 2>&1 | grep -qi 'concord'; then
-        # Concord (Rust)：没有 -v，也没有 -t 的帮助输出，版本来自配置里的 concord_v。
+        # Concord (Rust)：没有 -v，也没有 -t 的帮助输出，二进制自己报不出装的是哪一版。
+        # 版本只能由调用方告知：update_core 从 core-version 取到 crash_v_new，
+        # 菜单更新则直接读 release。优先用本轮确定的 crash_v_new，其次才是配置里
+        # 的 concord_v —— 后者是上一次安装留下的，拿它回写会把 core_v 写回旧版本，
+        # 于是"已是最新"永远成立、自动更新再也不触发。
         # 数据目录必须独立，否则 concord 会往 $BINDIR 里写自己的 config.yaml。
-        v="${concord_v:-0.1.0}"
+        v="${crash_v_new:-${concord_v:-0.1.0}}"
         COMMAND='"$TMPDIR/CrashCore run -c $TMPDIR/config.yaml -d $TMPDIR/concord-home"'
     elif "$TMPDIR"/core_new -h 2>&1 | grep -q '\-t';then
         v=$("$TMPDIR"/core_new -v 2>/dev/null | head -n 1 | sed 's/ linux.*//;s/.* //')
@@ -93,6 +97,15 @@ core_check(){
 core_webget(){
     . "$CRASHDIR"/libs/web_get_bin.sh
     . "$CRASHDIR"/libs/check_target.sh
+    # concord 的二进制报不出自己的版本（run -h 只说 session token missing），
+    # core_check 只能靠变量回写 core_v。这个变量必须在下载前定好，否则会拿
+    # 上一次安装残留的 concord_v 当版本号——菜单更新和定时任务两条路径都走这里，
+    # 所以统一在这一层取，不要指望调用方各自记得设。
+    if [ -z "${crash_v_new:-}" ] && echo "$crashcore" | grep -qi 'concord'; then
+        webget "$TMPDIR/concord_corever" "$rel/core-version" echooff
+        crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
+        rm -f "$TMPDIR/concord_corever"
+    fi
     if [ -z "$custcorelink" ];then
         [ -z "$zip_type" ] && zip_type='tar.gz'
         #若环境适合裸存(见store_raw_worth_it，按典型核心~45M估算)，避免下载upx，改取tar.gz的裸二进制
