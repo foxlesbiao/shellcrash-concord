@@ -16,6 +16,17 @@ store_raw_worth_it(){
     [ $(( rom_free - est )) -gt "${raw_margin:-8192}" ] && return 0 || return 1
 }
 
+# 内核校验：路由器没有 sha256sum 时用 openssl（小米原厂 busybox 不带 sha256sum）
+core_sha256() { # $1=文件
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" 2>/dev/null | sed 's/.*= *//'
+    else
+        return 1
+    fi
+}
+
 core_unzip() { #$1:需要解压的文件 $2:目标文件名
     if echo "$1" |grep -q 'tar.gz$' ;then
         [ "$BINDIR" = "$TMPDIR" ] && rm -rf "$TMPDIR"/CrashCore #小闪存模式防止空间不足
@@ -149,10 +160,9 @@ core_webget(){
     # 拿得到就必须对得上——下载来的二进制是要以 root 执行的。
     case "$custcorelink" in
     *concord*)
-        if command -v sha256sum >/dev/null 2>&1; then
+        if _got=$(core_sha256 "$TMPDIR/Coretmp.$zip_type"); then
             if webget "$TMPDIR/core.sha" "$custcorelink.sha256" echooff '' skipceroff; then
                 _want=$(cut -d' ' -f1 "$TMPDIR/core.sha" 2>/dev/null | head -1)
-                _got=$(sha256sum "$TMPDIR/Coretmp.$zip_type" | cut -d' ' -f1)
                 rm -f "$TMPDIR/core.sha"
                 [ "$_want" = "$_got" ] || {
                     command -v logger >/dev/null 2>&1 && logger "内核 sha256 不符（期望 $_want 实际 $_got），拒绝安装" 31
@@ -162,6 +172,8 @@ core_webget(){
             else
                 command -v logger >/dev/null 2>&1 && logger "取不到内核 sha256，跳过校验（$custcorelink）" 33
             fi
+        else
+            command -v logger >/dev/null 2>&1 && logger "没有 sha256sum/openssl，跳过内核校验" 33
         fi
         ;;
     esac

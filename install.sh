@@ -68,6 +68,17 @@ dl_text() { # $1=url，输出到 stdout
         wget -q -O - -T 10 "$1" 2>/dev/null
     fi
 }
+# 路由器上不一定有 sha256sum（小米原厂 busybox 就没编进去），openssl 一般都有
+sha256_of() { # $1=文件，输出 hex；都没有就返回 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" 2>/dev/null | sed 's/.*= *//'
+    else
+        return 1
+    fi
+}
+
 dl_file() { # $1=url $2=本地路径 $3=超时秒
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --retry-delay 2 --max-time "$3" -o "$2" "$1" 2>/dev/null
@@ -107,13 +118,15 @@ pick_sources() {
 # 两个资产都在 release 里配了 .sha256；缺校验和就换源，宁可不装也不执行来路不明的二进制。
 fetch() { # $1=远程文件名  $2=本地路径
     _ts=$(date +%s)
-    command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验下载内容"
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
+        die "没有 sha256sum 也没有 openssl，无法校验下载内容"
+    fi
     for _m in $MIRRORS "https://github.com"; do
         _url="$_m/$REPO/releases/download/$TAG/$1"
         dl_file "$_url?t=$_ts" "$2" 180 || { info " 下载失败，换源重试" >&2; continue; }
         _want=$(dl_text "$_url.sha256?t=$_ts" | head -1 | cut -d' ' -f1)
         [ -n "$_want" ] || { warn " 源上缺 $1.sha256，跳过"; continue; }
-        _got=$(sha256sum "$2" | cut -d' ' -f1)
+        _got=$(sha256_of "$2" | cut -d' ' -f1)
         [ "$_got" = "$_want" ] && { info " sha256 ok: $1"; return 0; }
         warn " $1 校验失败（期望 $_want 实际 $_got），丢弃换源"
     done
