@@ -60,12 +60,30 @@ MIRRORS="https://gh-proxy.com/https://github.com
 https://ghproxy.net/https://github.com
 https://ghfast.top/https://github.com"
 
+# 全新路由不一定有 curl（只有 busybox wget），两个都认。
+dl_text() { # $1=url，输出到 stdout
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 10 "$1" 2>/dev/null
+    else
+        wget -q -O - -T 10 "$1" 2>/dev/null
+    fi
+}
+dl_file() { # $1=url $2=本地路径 $3=超时秒
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 2 --retry-delay 2 --max-time "$3" -o "$2" "$1" 2>/dev/null
+    else
+        wget -q -O "$2" -T "$3" -t 2 "$1" 2>/dev/null
+    fi
+}
+
 pick_sources() {
+    # bootstrap 已经探过一轮，主流程不用再探（省 4 次超时探测）
+    [ -n "${REL_BASE:-}" ] && [ -n "${TAG:-}" ] && return 0
     info "探测下载源..."
     _ts=$(date +%s)
     _first=""
     for _m in $MIRRORS "https://github.com"; do
-        _tag=$(curl -fsSL --max-time 10 "$_m/$REPO/releases/latest/download/core-version?t=$_ts" 2>/dev/null | head -1 | tr -d '[:space:]')
+        _tag=$(dl_text "$_m/$REPO/releases/latest/download/core-version?t=$_ts" | head -1 | tr -d '[:space:]')
         if [ -n "$_tag" ]; then
             printf '  %-46s 可用（%s）\n' "$(echo "$_m" | sed 's|https://||')" "$_tag"
             [ -z "$_first" ] && { _first="$_m"; _first_tag="$_tag"; }
@@ -76,18 +94,28 @@ pick_sources() {
     [ -n "$_first" ] || die "下载源都不可用，检查网络"
     REL_BASE="$_first/$REPO/releases/download"
     TAG=$_first_tag
-    info "下载源: $REL_BASE  版本: $TAG"
+    # core-version 只随上游 tag 变；同一个 tag 被重发（CI --clobber）时看不出来。
+    # core-fingerprint = tag + 各架构资产的摘要，用来发现"二进制换了名字没换"。
+    FPRINT=$(dl_text "$_first/$REPO/releases/download/$TAG/core-fingerprint?t=$_ts" | head -1 | tr -d '[:space:]')
+    [ -n "$FPRINT" ] || FPRINT=$TAG
+    info "下载源: $REL_BASE  版本: $TAG  指纹: $FPRINT"
 }
 
-# 大文件下载：换源重试 + 时间戳破缓存。
+# 大文件下载：换源重试 + 时间戳破缓存 + sha256 强校验。
 # 用具体 tag 而不是 /latest/download（后者是重定向，镜像会缓存重定向目标）；
 # 再加 ?t= 是因为实测同一个 tag 的同一个 URL，本机拿到新包、路由器拿到几代前的旧包。
+# 两个资产都在 release 里配了 .sha256；缺校验和就换源，宁可不装也不执行来路不明的二进制。
 fetch() { # $1=远程文件名  $2=本地路径
     _ts=$(date +%s)
+    command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验下载内容"
     for _m in $MIRRORS "https://github.com"; do
         _url="$_m/$REPO/releases/download/$TAG/$1"
-        curl -fsSL --retry 2 --retry-delay 2 --max-time 180 -o "$2" "$_url?t=$_ts" 2>/dev/null && return 0
-        info " 下载失败，换源重试" >&2
+        dl_file "$_url?t=$_ts" "$2" 180 || { info " 下载失败，换源重试" >&2; continue; }
+        _want=$(dl_text "$_url.sha256?t=$_ts" | head -1 | cut -d' ' -f1)
+        [ -n "$_want" ] || { warn " 源上缺 $1.sha256，跳过"; continue; }
+        _got=$(sha256sum "$2" | cut -d' ' -f1)
+        [ "$_got" = "$_want" ] && { info " sha256 ok: $1"; return 0; }
+        warn " $1 校验失败（期望 $_want 实际 $_got），丢弃换源"
     done
     return 1
 }
@@ -128,27 +156,28 @@ pick_install_dir() {
     printf '%s\n' "===========================================================||" >&2
     _i=1
     _tab=$(printf '\t')
+    _list=$(mktemp) || die "mktemp 失败"
+    printf '%s\n' "$_cand" > "$_list"
     while IFS="$_tab" read -r _m _a _f; do
         printf ' %d) %-28s 剩余 %s\n' "$_i" "$_m" "$(awk -v k="$_a" 'BEGIN{printf (k>=1048576)?"%.1fG":"%.0fM", (k>=1048576)?k/1048576:k/1024}')" >&2
-        eval "_mnt_$_i=\$_m"
         _i=$((_i + 1))
-    done <<EOF
-$_cand
-EOF
+    done < "$_list"
     _max=$((_i - 1))
     printf ' 0) 退出\n' >&2
     printf '%s\n' "===========================================================||" >&2
     while :; do
         printf '请输入对应数字> ' >&2
-        read -r _sel || { printf '\n' >&2; return 1; }   # EOF（管道/非交互）就退出，别死循环
-        [ "$_sel" = "0" ] && return 1
+        read -r _sel || { printf '\n' >&2; rm -f "$_list"; return 1; }   # EOF（管道/非交互）就退出，别死循环
+        [ "$_sel" = "0" ] && { rm -f "$_list"; return 1; }
         case "$_sel" in
         ''|*[!0-9]*) printf ' 请输入数字\n' >&2; continue ;;
         esac
         [ "$_sel" -ge 1 ] && [ "$_sel" -le "$_max" ] && break
         printf ' 超出范围，1-%d\n' "$_max" >&2
     done
-    eval "echo \"\$_mnt_$_sel\""
+    # 不用 eval 存菜单项：挂载点带空格/引号时 eval 会跑偏
+    sed -n "${_sel}p" "$_list" | cut -f1
+    rm -f "$_list"
 }
 
 # 从零装到指定目录：直接用本仓库 release 里的 ShellCrash.tar.gz。
@@ -161,6 +190,14 @@ bootstrap_shellcrash() { # $1=安装目录（可为空，空则探测后让用�
     # 用户可能填了带 /ShellCrash 的路径，去掉避免套两层
     _dir=$(echo "$_dir" | sed 's#/\+#/#g; s#/*$##; s#/ShellCrash$##')
     _cd="$_dir/ShellCrash"
+    # init.sh 检测到容器会把 CRASHDIR 强制改成 /etc/ShellCrash（它的 docker 安装约定），
+    # 和 --bootstrap 指定的目录打架，装到一半才炸在 "cannot open libs/set_config.sh"。
+    if [ -f /.dockerenv ] || grep -qE '/(docker|lxc|kubepods|crio|containerd)/' /proc/1/cgroup 2>/dev/null; then
+        case "$_cd" in
+        /etc/ShellCrash) ;;
+        *) die "容器里 init.sh 只认 /etc/ShellCrash，请改用：sh install.sh --bootstrap /etc" ;;
+        esac
+    fi
     info "全新安装到 $_cd"
     mkdir -p "$_cd" || die "无法创建 $_cd"
     [ "$(df -k "$_dir" 2>/dev/null | awk 'NR==2{print $4}')" -gt 40960 ] 2>/dev/null \
@@ -186,9 +223,13 @@ bootstrap_shellcrash() { # $1=安装目录（可为空，空则探测后让用�
     # 上游的 init.sh 从来不是在 set -eu 下跑的，别让它继承我们的严格模式。
     ( set +eu; cd "$_cd" && . ./init.sh ) >"$_w/init.log" 2>&1 || true
 
-    # 三个副作用逐个验，少一个都说明初始化没跑完
+    # 三个副作用逐个验，少一个都说明初始化没跑完。
+    # 没有 systemd/procd/openrc 的系统（含容器）走"保守模式"：不建 /etc/init.d，
+    # 而是往配置里写 start_old。那不是失败，别把装好的系统判成没装。
     _bad=""
-    [ -f /etc/init.d/shellcrash ]          || _bad="$_bad /etc/init.d/shellcrash"
+    if [ ! -f /etc/init.d/shellcrash ] && ! grep -q '^start_old=' "$_cd/configs/ShellCrash.cfg" 2>/dev/null; then
+        _bad="$_bad 开机自启"
+    fi
     grep -q 'alias mm=' /etc/profile 2>/dev/null || _bad="$_bad /etc/profile别名"
     grep -q '^my_alias=mm' "$_cd/configs/ShellCrash.cfg" 2>/dev/null || _bad="$_bad my_alias"
     if [ -n "$_bad" ]; then
@@ -200,6 +241,8 @@ bootstrap_shellcrash() { # $1=安装目录（可为空，空则探测后让用�
         warn "  CRASHDIR=$_cd my_alias=mm sh $_cd/init.sh"
         die "安装未完成"
     fi
+    # 主流程马上要的是同一个包，留一份，别下第二遍
+    cp -f "$_w/p.tar.gz" "/tmp/scc.pkg.$$" 2>/dev/null && PKG_REUSE="/tmp/scc.pkg.$$"
     rm -rf "$_w"
     info "ShellCrash 已装好，别名 mm"
 }
@@ -221,8 +264,10 @@ CFG="$CRASHDIR/configs/ShellCrash.cfg"
 
 set_cfg() {
     k=$1; v=$2
+    # 值里可能有 & 或 |（URL 查询串）：不转义的话 sed 会把 & 当"整行匹配"
+    _v=$(printf '%s' "$v" | sed 's/[\\&|]/\\&/g')
     if grep -q "^$k=" "$CFG" 2>/dev/null; then
-        sed -i "s|^$k=.*|$k=$v|" "$CFG"
+        sed -i "s|^$k=.*|$k=$_v|" "$CFG"
     else
         printf '%s=%s\n' "$k" "$v" >> "$CFG"
     fi
@@ -247,24 +292,28 @@ if [ -n "$REQ_TAG" ]; then
     v*|[0-9]*) info "指定版本: $REQ_TAG（跳过最新检查）"; TAG="$REQ_TAG" ;;
     *) die "版本号格式不对：$REQ_TAG（应形如 v0.1.0-r31）" ;;
     esac
+    # 指纹必须跟着钉住的 tag 重新取，否则 core_v 会写成最新版的指纹
+    FPRINT=$(dl_text "$REL_BASE/$TAG/core-fingerprint?t=$(date +%s)" | head -1 | tr -d '[:space:]')
+    [ -n "$FPRINT" ] || FPRINT=$TAG
 fi
 # 必须用探测选中的镜像，不能写死 github.com —— 路由器直连不通，
 # 定时任务 update_core 会拿这个 URL 去下载，直连就永远失败。
 #
-# 默认走 latest 而不是钉住 $TAG：custcorelink 会被写进配置，update_core 天天
-# 拿它下载。钉死版本的话，脚本第一次装的 r31 会一直下 r31，而 core_v 又被
-# core-version 更新成 r43 —— 于是"已经是最新"永远成立，自动更新彻底失效。
-# 只有用户显式要某个版本（REQ_TAG）时才钉死。
-if [ -n "$REQ_TAG" ]; then
-    CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/$TAG/concord-$CONCORD_ARCH.gz}"
-else
-    CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/latest/download/concord-$CONCORD_ARCH.gz}"
-fi
+# 这里钉住具体 tag，再由 update_core 每天把它改写成 /releases/latest/download/：
+# GitHub 没有 /releases/download/latest/download/<asset> 这种路径（实测 404），
+# 之前那样拼出来的 custcorelink 让内核自动更新静默失败了很久。
+CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/$TAG/concord-$CONCORD_ARCH.gz}"
 
 # ---------- 拉取改过的脚本 ----------
 WORK="/tmp/scc.$$"; mkdir -p "$WORK"
-info "下载 ShellCrash 脚本包"
-fetch "ShellCrash.tar.gz" "$WORK/scripts.tar.gz" || die "下载脚本包失败"
+if [ -n "${PKG_REUSE:-}" ] && [ -s "$PKG_REUSE" ]; then
+    info "复用 bootstrap 下载的脚本包"
+    cp -f "$PKG_REUSE" "$WORK/scripts.tar.gz" || die "复制脚本包失败"
+    rm -f "$PKG_REUSE"
+else
+    info "下载 ShellCrash 脚本包"
+    fetch "ShellCrash.tar.gz" "$WORK/scripts.tar.gz" || die "下载脚本包失败"
+fi
 mkdir -p "$WORK/scripts"
 tar -xzf "$WORK/scripts.tar.gz" -C "$WORK/scripts" || die "解包失败"
 # 解出来的就是 $CRASHDIR 的内容结构（init.sh / libs/ / menus/ / starts/ / lang/ ...）
@@ -300,9 +349,12 @@ if [ -f "$CRASHDIR/menus/task_cmd.sh" ]; then
 fi
 
 # ---------- 配置 ----------
-# 版本从 release 的 core-version asset 取。不能用 api.github.com——国内路由器实测超时，
-# 拿不到就会写成 core_v=unknown，导致「自动更新内核」每天判定有新版本、白下一次 12MB。
-VER="$TAG"
+# 版本从 release 的 core-fingerprint / core-version 取。不能用 api.github.com——
+# 国内路由器实测超时，拿不到就会写成 core_v=unknown，导致「自动更新内核」每天
+# 判定有新版本、白下一次 15MB。
+# core_v 存指纹（tag+资产摘要）而不是 tag：CI 会在同一个 tag 下重发资产，
+# 只比 tag 的话二进制换了也看不出来。
+VER="${FPRINT:-$TAG}"
 [ -z "$VER" ] && VER=unknown
 set_cfg crashcore    concord
 set_cfg concord_v    "$VER"
@@ -321,42 +373,68 @@ info "command.env: concord run -c -d /tmp/concord-home"
 # ---------- 内核 ----------
 mkdir -p "$TMPDIR/concord-home" 2>/dev/null || true
 # 内核在 $CRASHDIR/CrashCore.raw；$CRASHDIR/CrashCore 是 $TMPDIR 下的软链，这里不存在。
-# 原来判断的就是那个不存在的路径，于是每次安装都判定"没装内核"、重下 12MB。
+# 原来判断的就是那个不存在的路径，于是每次安装都判定"没装内核"、重下 15MB。
 if [ -f "$CRASHDIR/CrashCore.raw" ] && "$CRASHDIR/CrashCore.raw" run -h 2>&1 | grep -qi concord; then
     info "内核已是 concord，跳过下载"
 else
     info "下载 concord 内核"
     fetch "concord-$CONCORD_ARCH.gz" "$WORK/concord.gz" || die "下载内核失败"
-    gzip -dc "$WORK/concord.gz" > "$WORK/concord" || die "解压内核失败"
-    chmod +x "$WORK/concord"
-    "$WORK/concord" run -h 2>&1 | grep -qi concord || die "下载到的不是 concord 内核"
-    cp -f "$WORK/concord" "$CRASHDIR/CrashCore.raw"
-    chmod +x "$CRASHDIR/CrashCore.raw"
+    # 直接解到目标盘：30MB 裸二进制不再先进 tmpfs（低内存路由器会 ENOSPC）
+    gzip -dc "$WORK/concord.gz" > "$CRASHDIR/CrashCore.raw.new" || { rm -f "$CRASHDIR/CrashCore.raw.new"; die "解压内核失败（空间不足？旧内核未动）"; }
+    rm -f "$WORK/concord.gz"
+    chmod +x "$CRASHDIR/CrashCore.raw.new"
+    # 跑一次才知道这机器到底缺不缺 musl loader：缺 loader 和"下错包"是两回事，
+    # 原来一律报"下载到的不是 concord 内核"，把人往错方向带。
+    _out=$("$CRASHDIR/CrashCore.raw.new" run -h 2>&1) || true
+    if ! echo "$_out" | grep -qi concord; then
+        rm -f "$CRASHDIR/CrashCore.raw.new"
+        case "$_out" in
+        *"not found"*|*"No such file"*)
+            die "这台的系统缺 musl 运行库（$_out）。concord 是 musl 动态链接，只适用于 OpenWrt 一类 musl 系统" ;;
+        *)
+            die "下载到的不是 concord 内核：$_out" ;;
+        esac
+    fi
+    mv -f "$CRASHDIR/CrashCore.raw.new" "$CRASHDIR/CrashCore.raw" || die "替换内核失败（旧内核未动）"
     info "内核已更新: $(ls -lh "$CRASHDIR/CrashCore.raw" | awk '{print $5}')"
 fi
 
 info "重启 ShellCrash"
 sh "$CRASHDIR/start.sh" restart >/dev/null 2>&1 || true
-sleep 12
+# 固定 sleep 12 在慢盘/慢 CPU 上会假失败；等到进程出现或超时
+_i=0
+while [ "$_i" -lt 20 ]; do
+    pgrep -f "CrashCore run -c" >/dev/null 2>&1 && break
+    sleep 1; _i=$((_i + 1))
+done
 
 # ---------- 面板 ----------
-# concord 不支持 external-ui，用 uhttpd 托管 ShellCrash 自带的 zashboard 目录
+# concord 不支持 external-ui，用 uhttpd 托管 ShellCrash 自带的 zashboard 目录。
+# 面板和 9999 API 都没有鉴权：只绑内网地址，别让它听在 0.0.0.0 被 WAN 侧摸到。
 UI_DIR="$CRASHDIR/ui"
 if [ -d "$UI_DIR" ] && [ -x /usr/sbin/uhttpd ]; then
-    if ! netstat -lnt 2>/dev/null | grep -q ":8090 "; then
-        uhttpd -p 0.0.0.0:8090 -h "$UI_DIR" 2>/dev/null && info "面板已启动: http://<路由器IP>:8090/"
-    fi
-    # 开机自启（幂等：已加过就跳过）
-    if [ -f /etc/rc.local ] && ! grep -q "shellcrash-concord-ui" /etc/rc.local 2>/dev/null; then
-        cp -f /etc/rc.local /etc/rc.local.bak_scc 2>/dev/null || true
-        cat > /tmp/scc-ui.sh <<UIEOF
+    _lanip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+    [ -n "$_lanip" ] || { _lanip=0.0.0.0; warn "取不到内网地址，面板只能绑 0.0.0.0（确认防火墙挡住 WAN）"; }
+
+    cat > "$CRASHDIR/ui-server.sh" <<UIEOF
 #!/bin/sh
 # shellcrash-concord-ui: concord 没有内置面板，用 uhttpd 托管 zashboard
-( sleep 25; [ -d "$UI_DIR" ] && ! netstat -lnt 2>/dev/null | grep -q ':8090 ' && uhttpd -p 0.0.0.0:8090 -h "$UI_DIR" ) &
+( sleep 25; [ -d "$UI_DIR" ] && ! netstat -lnt 2>/dev/null | grep -q ':8090 ' && uhttpd -p $_lanip:8090 -h "$UI_DIR" ) &
 UIEOF
-        chmod +x /tmp/scc-ui.sh
-        cp -f /tmp/scc-ui.sh "$CRASHDIR/ui-server.sh"
-        sed -i "/^exit 0/i $CRASHDIR/ui-server.sh # shellcrash-concord-ui" /etc/rc.local 2>/dev/null || true
+    chmod +x "$CRASHDIR/ui-server.sh"
+
+    if ! netstat -lnt 2>/dev/null | grep -q ":8090 "; then
+        uhttpd -p "$_lanip:8090" -h "$UI_DIR" 2>/dev/null && info "面板已启动: http://$_lanip:8090/"
+    fi
+
+    # 开机自启（幂等）。rc.local 不存在或没有 exit 0 时原来会静默什么都不做。
+    # 只读 rootfs 上写不进去也不能让整个安装失败——面板只是附带功能。
+    [ -f /etc/rc.local ] || printf '#!/bin/sh\nexit 0\n' > /etc/rc.local 2>/dev/null || true
+    grep -q '^[[:space:]]*exit 0' /etc/rc.local 2>/dev/null || printf '\nexit 0\n' >> /etc/rc.local 2>/dev/null || true
+    if ! grep -q "shellcrash-concord-ui" /etc/rc.local 2>/dev/null; then
+        cp -f /etc/rc.local /etc/rc.local.bak_scc 2>/dev/null || true
+        sed -i "/^[[:space:]]*exit 0/i \"$CRASHDIR/ui-server.sh\" # shellcrash-concord-ui" /etc/rc.local 2>/dev/null \
+            || warn "写 /etc/rc.local 失败，面板重启后需要手动拉起"
         info "已设置面板开机自启"
     fi
 fi
@@ -366,8 +444,12 @@ CPID=$(pgrep -f "CrashCore run -c" 2>/dev/null | head -1 || true)
 if [ -n "$CPID" ]; then
     RSS=$(awk '/VmRSS/{print $2}' "/proc/$CPID/status" 2>/dev/null || echo '?')
     info "运行中 PID=$CPID RSS=${RSS}kB"
-    curl -s -o /dev/null -w "[自检] google204=%{http_code}/%{time_total}s\n" --max-time 15 \
-        -x http://127.0.0.1:7890 https://www.gstatic.com/generate_204 || true
+    if command -v curl >/dev/null 2>&1; then
+        curl -s -o /dev/null -w "[自检] google204=%{http_code}/%{time_total}s\n" --max-time 15 \
+            -x http://127.0.0.1:7890 https://www.gstatic.com/generate_204 || true
+    else
+        info "[自检] 没有 curl，跳过出口检查"
+    fi
     info "完成"
     alias_hint
 else

@@ -14,3 +14,8 @@ ShellCrash/bin/*/*.raw
 *.pid
 ShellCrash/configs/*.bak
 ShellCrash/.orig/
+
+# release 生成的脚本包：仓库里存一份只会和 release 漂移（曾经存的是几代前的包，
+# 里面还套着 base.tar.gz）。以 release 资产为唯一来源。
+/ShellCrash.tar.gz
+/ShellCrash/ShellCrash.tar.gz

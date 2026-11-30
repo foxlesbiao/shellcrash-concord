@@ -1,11 +1,22 @@
 #!/bin/sh
 # shellcrash-concord 冒烟测试
 # 用法: sh smoke-test.sh            # 只读检查
-#       sh smoke-test.sh --full     # 额外做写操作（更新脚本/重启）
+#       CRASHDIR=/mnt/xxx/ShellCrash sh smoke-test.sh
 #
 # 在路由器上执行（需要 root）。只读部分可随时跑。
 
-CD="${CRASHDIR:-/mnt/usb-f9820b49/ShellCrash}"
+# 目录自己找：以前写死 /mnt/usb-f9820b49，换台机器全是 FAIL
+if [ -z "${CD:-}" ]; then
+    if [ -n "${CRASHDIR:-}" ]; then
+        CD="$CRASHDIR"
+    else
+        for d in /etc/ShellCrash /mnt/*/ShellCrash /data/ShellCrash /root/ShellCrash; do
+            [ -f "$d/start.sh" ] && { CD="$d"; break; }
+        done
+    fi
+fi
+[ -n "${CD:-}" ] && [ -d "$CD" ] || { echo "找不到 ShellCrash 目录，用 CRASHDIR=/path/to/ShellCrash 指定" >&2; exit 2; }
+
 PASS=0
 FAIL=0
 WARN=0
@@ -45,7 +56,7 @@ grep -q 'set_vmess' "$CD/menus/7_gateway.sh" 2>/dev/null \
 [ -d "$CD/.orig" ] && no "仍有 .orig 备份目录" || ok "无 .orig 备份目录"
 
 # 不该有 sing-box 专用脚本
-SB=$(ls "$CD/starts" "$CD/menus" "$CD/libs" 2>/dev/null | grep -ci 'singbox\|core_exchange')
+SB=$(find "$CD/starts" "$CD/menus" "$CD/libs" -maxdepth 1 \( -name '*singbox*' -o -name '*core_exchange*' \) 2>/dev/null | wc -l | tr -d ' ')
 [ "${SB:-0}" -eq 0 ] && ok "无 sing-box 专用脚本" || no "还有 $SB 个 sing-box 脚本"
 
 # ---------- 2. 启动命令 ----------
@@ -69,9 +80,15 @@ else
     no "concord 进程未运行"
 fi
 
-for port in 7890 9999 8090; do
-    netstat -lnt 2>/dev/null | grep -q ":$port " && ok "端口 $port 监听中" || no "端口 $port 未监听"
-done
+# 端口只在进程真跑着的时候要求监听；服务停了就别报一堆假 FAIL
+if [ -n "$PID" ]; then
+    for port in 7890 9999; do
+        netstat -lnt 2>/dev/null | grep -q ":$port " && ok "端口 $port 监听中" || no "端口 $port 未监听"
+    done
+else
+    warn "进程没跑，跳过 7890/9999 端口检查"
+fi
+netstat -lnt 2>/dev/null | grep -q ":8090 " && ok "端口 8090 监听中" || warn "8090 未监听（面板没起）"
 
 # ---------- 4. 代理功能 ----------
 sec "4. 代理功能"
@@ -143,14 +160,33 @@ fi
 # ---------- 7. 更新源可达 ----------
 sec "7. 更新源"
 
-REL='https://gh-proxy.com/https://github.com/foxlesbiao/shellcrash-concord/releases/latest/download'
-for f in version ShellCrash.tar.gz; do
+# 配置里钉着的 custcorelink 才是自动更新真正会走的那条路；先验它。
+CL=$(grep '^custcorelink=' "$CD/configs/ShellCrash.cfg" 2>/dev/null | cut -d= -f2-)
+REL=$(printf '%s' "$CL" | sed 's#/concord-[^/]*$##')
+case "$REL" in
+http*) ;;
+*) REL='https://gh-proxy.com/https://github.com/foxlesbiao/shellcrash-concord/releases/latest/download' ;;
+esac
+
+if [ -n "$CL" ]; then
+    C=$(curl -sIL -o /dev/null -w '%{http_code}' --max-time 45 "$CL" 2>/dev/null)
+    case "$C" in
+    200 | 302) ok "custcorelink 可达（$C）" ;;
+    *) no "custcorelink 不可达（$C），内核自动更新会一直失败" "$CL" ;;
+    esac
+fi
+
+for f in version ShellCrash.tar.gz core-fingerprint; do
     C=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 45 "$REL/$f" 2>/dev/null)
-    [ "$C" = "200" ] && ok "release/$f 可达" || no "release/$f 不可达" "code=$C"
+    [ "$C" = "200" ] && ok "release/$f 可达" || warn "release/$f 不可达（$C）"
 done
 
 V=$(curl -sL --max-time 30 "$REL/version" 2>/dev/null)
 [ -n "$V" ] && ok "远端版本: $V" || no "取不到远端版本"
+LOCAL=$(cat "$CD/version" 2>/dev/null)
+[ -n "$V" ] && [ -n "$LOCAL" ] && {
+    [ "$V" = "$LOCAL" ] && ok "管理脚本已是最新（$LOCAL）" || warn "管理脚本可更新：$LOCAL -> $V"
+}
 
 J='https://testingcf.jsdelivr.net/gh/foxlesbiao/shellcrash-concord@main/ShellCrash/bin/geodata/cn_mini.mmdb'
 C=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 45 "$J" 2>/dev/null)

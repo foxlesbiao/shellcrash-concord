@@ -70,22 +70,33 @@ core_check(){
         rm -rf "$1" "$TMPDIR"/core_new
         return 2
     else
-        rm -f "$BINDIR"/CrashCore.tar.gz "$BINDIR"/CrashCore.gz "$BINDIR"/CrashCore.upx "$BINDIR"/CrashCore.raw
+        # 先写 .new 再 rename：原来是先 rm 掉旧内核再 mv，midway 失败就没有内核了
+        case "$zip_type" in
+        upx)  _keep=CrashCore.upx ;;
+        '')   _keep='' ;;
+        *)    _keep="CrashCore.$zip_type" ;;
+        esac
         if [ "$zip_type" = 'upx' ];then
-            mv -f "$1" "$BINDIR/CrashCore.upx"
+            mv -f "$1" "$BINDIR/$_keep.new" && mv -f "$BINDIR/$_keep.new" "$BINDIR/$_keep" || return 2
             rm -f "$TMPDIR"/core_new
-            ln -sf "$BINDIR/CrashCore.upx" "$TMPDIR/CrashCore"
+            ln -sf "$BINDIR/$_keep" "$TMPDIR/CrashCore"
         elif store_raw_worth_it "$(wc -c < "$TMPDIR/core_new")" ;then
+            mv -f "$TMPDIR/core_new" "$BINDIR/CrashCore.raw.new" && mv -f "$BINDIR/CrashCore.raw.new" "$BINDIR/CrashCore.raw" || return 2
+            _keep=CrashCore.raw
             rm -f "$1"
-            mv -f "$TMPDIR/core_new" "$BINDIR/CrashCore.raw"
             ln -sf "$BINDIR/CrashCore.raw" "$TMPDIR/CrashCore"
         elif [ -z "$zip_type" ];then
-            gzip -c "$TMPDIR/core_new" > "$BINDIR/CrashCore.gz"
+            gzip -c "$TMPDIR/core_new" > "$BINDIR/CrashCore.gz.new" && mv -f "$BINDIR/CrashCore.gz.new" "$BINDIR/CrashCore.gz" || return 2
+            _keep=CrashCore.gz
             mv -f "$TMPDIR/core_new" "$TMPDIR/CrashCore"
         else
-            mv -f "$1" "$BINDIR/CrashCore.$zip_type"
+            mv -f "$1" "$BINDIR/$_keep.new" && mv -f "$BINDIR/$_keep.new" "$BINDIR/$_keep" || return 2
             mv -f "$TMPDIR/core_new" "$TMPDIR/CrashCore"
         fi
+        # 落盘成功后再清掉别的形态，避免两三个内核副本同时占空间
+        for _f in CrashCore.tar.gz CrashCore.gz CrashCore.upx CrashCore.raw; do
+            [ "$_f" = "$_keep" ] || rm -f "$BINDIR/$_f"
+        done
         core_v="$v"
         setconfig COMMAND "$COMMAND" "$CRASHDIR"/configs/command.env && . "$CRASHDIR"/configs/command.env
         setconfig crashcore "$crashcore"
@@ -101,29 +112,59 @@ core_webget(){
     # core_check 只能靠变量回写 core_v。这个变量必须在下载前定好，否则会拿
     # 上一次安装残留的 concord_v 当版本号——菜单更新和定时任务两条路径都走这里，
     # 所以统一在这一层取，不要指望调用方各自记得设。
+    # 取指纹而不是 tag：同一个 tag 下 CI 会重发资产，只比 tag 会判定"已是最新"。
     if [ -z "${crash_v_new:-}" ] && echo "$crashcore" | grep -qi 'concord'; then
-        webget "$TMPDIR/concord_corever" "$rel/core-version" echooff
+        webget "$TMPDIR/concord_corever" "$rel/core-fingerprint" echooff '' skipceroff
         crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
+        if [ -z "$crash_v_new" ]; then # 老 release 没有指纹资产，退回 tag
+            webget "$TMPDIR/concord_corever" "$rel/core-version" echooff '' skipceroff
+            crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
+        fi
         rm -f "$TMPDIR/concord_corever"
     fi
+    _rc=0
     if [ -z "$custcorelink" ];then
         [ -z "$zip_type" ] && zip_type='tar.gz'
         #若环境适合裸存(见store_raw_worth_it，按典型核心~45M估算)，避免下载upx，改取tar.gz的裸二进制
         [ "$zip_type" = 'upx' ] && store_raw_worth_it 47185920 && zip_type='tar.gz'
-        get_bin "$TMPDIR/Coretmp.$zip_type" "bin/$crashcore/${target}-linux-${cpucore}.$zip_type"
+        get_bin "$TMPDIR/Coretmp.$zip_type" "bin/$crashcore/${target}-linux-${cpucore}.$zip_type" || _rc=1
     else
         case "$custcorelink" in
             *.tar.gz) zip_type="tar.gz" ;;
             *.gz)     zip_type="gz" ;;
             *.upx)    zip_type="upx" ;;
         esac
-        [ -n "$zip_type" ] && webget "$TMPDIR/Coretmp.$zip_type" "$custcorelink"
+        # 第五个参数 skipceroff = 不跳过证书校验（webget 默认是 -k，root 跑的东西不能这样）
+        if [ -n "$zip_type" ]; then
+            webget "$TMPDIR/Coretmp.$zip_type" "$custcorelink" '' '' skipceroff || _rc=1
+        else
+            _rc=1
+        fi
     fi
-    #校验内核
-    if [ "$?" = 0 ];then
-        core_check "$TMPDIR/Coretmp.$zip_type"
-    else
+    if [ "$_rc" != 0 ]; then
         rm -f "$TMPDIR/Coretmp.$zip_type"
         return 1
     fi
+    # 资产校验：release 里每个 .gz 都配了 .sha256。拿不到校验和（自定义链接）时放行，
+    # 拿得到就必须对得上——下载来的二进制是要以 root 执行的。
+    case "$custcorelink" in
+    *concord*)
+        if command -v sha256sum >/dev/null 2>&1; then
+            if webget "$TMPDIR/core.sha" "$custcorelink.sha256" echooff '' skipceroff; then
+                _want=$(cut -d' ' -f1 "$TMPDIR/core.sha" 2>/dev/null | head -1)
+                _got=$(sha256sum "$TMPDIR/Coretmp.$zip_type" | cut -d' ' -f1)
+                rm -f "$TMPDIR/core.sha"
+                [ "$_want" = "$_got" ] || {
+                    command -v logger >/dev/null 2>&1 && logger "内核 sha256 不符（期望 $_want 实际 $_got），拒绝安装" 31
+                    rm -f "$TMPDIR/Coretmp.$zip_type"
+                    return 1
+                }
+            else
+                command -v logger >/dev/null 2>&1 && logger "取不到内核 sha256，跳过校验（$custcorelink）" 33
+            fi
+        fi
+        ;;
+    esac
+    #校验内核
+    core_check "$TMPDIR/Coretmp.$zip_type"
 }

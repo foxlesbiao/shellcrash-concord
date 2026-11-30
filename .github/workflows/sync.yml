@@ -29,6 +29,26 @@ jobs:
         with:
           fetch-depth: 0   # 版本号按 commit 数算，浅克隆数不出来
 
+      # 测试原来只在本地手动跑，改了 install.sh 也没人发现（双 download 的 404
+      # 地址就是这样进主干的）。发版前强制过：语法 + 补丁逻辑 + shellcheck。
+      - name: Lint and test
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh -n smoke-test.sh
+          sh -n test-patches.sh
+          sh -n merge-upstream.sh
+          sh -n regen-patch.sh
+          find ShellCrash/scripts -name '*.sh' -print0 | xargs -0 -n1 sh -n
+          echo "syntax ok"
+          env -u TMPDIR sh test-patches.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh -S warning install.sh smoke-test.sh test-patches.sh \
+              merge-upstream.sh regen-patch.sh
+          else
+            echo "shellcheck not installed, skipped"
+          fi
+
       - name: Resolve upstream release
         id: upstream
         env:
@@ -116,6 +136,10 @@ jobs:
           done
           echo "--- 产物 ---"
           ls -1 concord-*.gz
+          # 指纹 = tag + 全部架构资产的摘要。同一个 tag 被 --clobber 重发时，
+          # core-version 不变，路由器就永远判定"已是最新"；指纹能看出资产换了。
+          echo "${{ steps.upstream.outputs.tag }}+$(cat concord-*.gz.sha256 | sort | sha256sum | cut -c1-8)" > core-fingerprint
+          cat core-fingerprint
 
       - name: Package ShellCrash scripts
         run: |
@@ -191,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           # 所有架构的内核 + 脚本包 + 版本号，一次传完
-          ASSETS=$(ls concord-*.gz concord-*.gz.sha256 ShellCrash.tar.gz ShellCrash.tar.gz.sha256 zashboard.tar.gz version core-version | tr '\n' ' ')
+          ASSETS=$(ls concord-*.gz concord-*.gz.sha256 ShellCrash.tar.gz ShellCrash.tar.gz.sha256 zashboard.tar.gz version core-version core-fingerprint | tr '\n' ' ')
           echo "上传: $ASSETS"
           ARCHLIST=$(ls concord-*.gz | sed 's/^concord-//; s/\.gz$//' | tr '\n' ' ')
 
@@ -206,7 +230,7 @@ jobs:
 
           **架构**：$ARCHLIST
 
-          - 全部静态链接，可直接在 OpenWrt（musl）上运行
+          - 全部为 musl 动态链接（解释器 /lib/ld-musl-*），OpenWrt 自带；glibc 发行版跑不了
           - 用法：\`sh install.sh\`（会按 \`uname -m\` 自动选架构）
           - 菜单「更新内核」也会按当前 CPU 架构自动选
           - 校验：\`sha256sum -c concord-<arch>.gz.sha256\`

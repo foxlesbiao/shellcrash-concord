@@ -7,11 +7,14 @@
 # 用法: sh test-patches.sh
 # 退出码 = 失败数
 
+# 本文件会把生产脚本里的片段 source 进来执行，所以 SC2034/SC2154
+# （"变量未使用/未赋值"）是预期噪声：变量真正被 source 进来的代码消费。
+# shellcheck disable=SC2034,SC2154
 SRC="${SRC:-$(dirname "$0")/ShellCrash/scripts}"
 PASS=0; FAIL=0
 
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m  %s\n' "$1"; }
-no()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m  %s\n' "$1"; [ -n "$2" ] && printf '        期望: %s\n        实际: %s\n' "$3" "$2"; }
+no()   { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m  %s\n' "$1"; [ -n "$2" ] && printf '        期望: %s\n        实际: %s\n' "$3" "$2"; return 0; }
 eq()  { [ "$2" = "$3" ] && ok "$1" || no "$1" "$2" "$3"; }
 has() { echo "$2" | grep -q "$3" && ok "$1" || no "$1" "$2" "包含 $3"; }
 hasnt(){ echo "$2" | grep -q "$3" && no "$1" "$2" "不含 $3" || ok "$1"; }
@@ -71,7 +74,7 @@ cp "$SANDBOX/core_new" "$SANDBOX/test-bin"; crashcore=concord
 core_check "$SANDBOX/test-bin"
 has "concord 识别 -> COMMAND 用 run -c" "$COMMAND" 'run -c'
 hasnt "concord 不用 mihomo 的 -f 参数" "$COMMAND" ' -f '
-N=$(ls "$BINDIR" 2>/dev/null | grep -cE '^CrashCore\.(raw|gz|upx|tar\.gz)$')
+N=$(find "$BINDIR" -maxdepth 1 -name 'CrashCore.*' 2>/dev/null | grep -cE 'CrashCore\.(raw|gz|upx|tar\.gz)$')
 eq  "concord 内核已落盘（raw/gz/upx 之一）" "$N" "1"
 grep -q 'CrashCore run -c' "$CRASHDIR/configs/command.env" 2>/dev/null \
     && ok "command.env 已写入 concord 启动命令" || no "command.env 未写入 concord 启动命令" \
@@ -110,6 +113,27 @@ core_find
 LINK=$(readlink "$TMPDIR/CrashCore" 2>/dev/null)
 eq  "只有备份时不加载" "$LINK" ""
 
+# ---------- 2.5 替换失败时旧内核必须还在 ----------
+sec "2.5 内核替换的原子性"
+
+if [ "$(id -u)" = "0" ]; then
+    ok "跳过：root 无视目录权限，模拟不出写入失败"
+else
+    RO="$SANDBOX/ro"; mkdir -p "$RO"
+    printf 'OLD' > "$RO/CrashCore.raw"
+    fake_core concord
+    cp "$SANDBOX/core_new" "$SANDBOX/newcore"
+    BINDIR_SAVE="$BINDIR"
+    BINDIR="$RO"; TMPDIR="$SANDBOX/tmp2"; mkdir -p "$TMPDIR"
+    chmod 500 "$RO"
+    core_check "$SANDBOX/newcore" >/dev/null 2>&1
+    RC=$?
+    chmod 700 "$RO"
+    [ "$RC" != "0" ] && ok "替换失败返回非 0（$RC）" || no "替换失败却返回 0"
+    eq "旧内核没有被提前删掉" "$(cat "$RO/CrashCore.raw" 2>/dev/null)" "OLD"
+    BINDIR="$BINDIR_SAVE"; TMPDIR="$SANDBOX/tmp"
+fi
+
 # ---------- 3. get_bin：更新源 URL ----------
 sec "3. get_bin() 更新源 URL"
 
@@ -142,20 +166,14 @@ has "custcorelink 含 concord 也能识别" "$U" 'shellcrash-concord'
 # ---------- 4. menu.sh 面板地址 ----------
 sec "4. 面板地址 hostdir"
 
-hostdir_of() {
-    crashcore="$1"; CRASHDIR="$SANDBOX/crash"; db_port=9999
-    if [ -f /www/clash/index.html ]; then hostdir=/clash
-    elif echo "$crashcore" | grep -qi 'concord'; then hostdir=":8090"
-    else hostdir=":$db_port/ui"; fi
-    echo "$hostdir"
+# 直接执行 menu.sh 里那段真实分支，不另写一份逻辑（以前测的是副本，改坏真文件也全绿）
+hostdir_from_menu() {
+    awk '/^    if \[ -f \/www\/clash\/index\.html \]; then$/,/^    fi$/' "$SRC/menu.sh" > "$SANDBOX/hostdir.sh"
+    ( crashcore="$1"; CRASHDIR="$SANDBOX/crash"; db_port=9999; . "$SANDBOX/hostdir.sh"; printf '%s' "$hostdir" )
 }
-eq "concord -> :8090"          "$(hostdir_of concord)" ":8090"
-eq "meta -> :9999/ui"          "$(hostdir_of meta)"    ":9999/ui"
-eq "singboxr -> :9999/ui"      "$(hostdir_of singboxr)" ":9999/ui"
-
-# 真文件里的分支也要在（防止改回硬编码）
-grep -q "concord' \]; then" "$SRC/menu.sh" 2>/dev/null || grep -q "grep -qi 'concord'" "$SRC/menu.sh" \
-    && ok "menu.sh 里有 concord 分支" || no "menu.sh 里没有 concord 分支"
+eq "concord -> :8090"     "$(hostdir_from_menu concord)"  ":8090"
+eq "meta -> :9999/ui"     "$(hostdir_from_menu meta)"     ":9999/ui"
+eq "singboxr -> :9999/ui" "$(hostdir_from_menu singboxr)" ":9999/ui"
 
 # ---------- 5. clash_check：不被换回 mihomo ----------
 sec "5. clash_check() 不换内核"
@@ -188,23 +206,19 @@ has "非 concord + vless 会触发换内核（原行为保留）" "$(cat "$SANDB
 # ---------- 6. init.sh 生成 command.env ----------
 sec "6. init.sh command.env"
 
-gen_command() {
-    CFG_PATH="$1"
-    if [ -n "$(grep 'crashcore=concord' "$CFG_PATH")" ]; then
-        COMMAND='"$TMPDIR/CrashCore run -c $TMPDIR/config.yaml -d $TMPDIR/concord-home"'
-    else
-        COMMAND='"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
-    fi
-    echo "$COMMAND"
+# 同样执行真文件里的 if 块，而不是复刻一份
+command_from_init() {
+    awk '/^if \[ -n .*crashcore=concord/,/^fi$/' "$SRC/init.sh" > "$SANDBOX/command.sh"
+    ( CFG_PATH="$1"; . "$SANDBOX/command.sh"; printf '%s' "$COMMAND" )
 }
-eq "concord -> run -c"       "$(gen_command "$CFG")"  '"$TMPDIR/CrashCore run -c $TMPDIR/config.yaml -d $TMPDIR/concord-home"'
+eq "concord -> run -c" "$(command_from_init "$CFG")" \
+    '"$TMPDIR/CrashCore run -c $TMPDIR/config.yaml -d $TMPDIR/concord-home"'
 printf 'crashcore=singboxr\n' > "$SANDBOX/cfg2"
-eq "singbox -> 回落"         "$(gen_command "$SANDBOX/cfg2")" '"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
+eq "singbox -> 回落" "$(command_from_init "$SANDBOX/cfg2")" \
+    '"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
 printf 'crashcore=meta\n' > "$SANDBOX/cfg3"
-eq "meta -> -d/-f"           "$(gen_command "$SANDBOX/cfg3")" '"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
-
-# 真实 init.sh 里要有这个分支
-grep -q "crashcore=concord" "$SRC/init.sh" && ok "init.sh 里有 concord 分支" || no "init.sh 里没有 concord 分支"
+eq "meta -> -d/-f" "$(command_from_init "$SANDBOX/cfg3")" \
+    '"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
 
 # ---------- 6.5 tun stack ----------
 sec "6.5 tun stack 兼容性"
@@ -316,7 +330,7 @@ DANGLING=$(grep -rn 'singbox_modify\|singbox_check\|singbox_config_check\|provid
 DBDIR="$(dirname "$0")/ShellCrash/bin/dashboard"
 [ -f "$DBDIR/zashboard.tar.gz" ] && ok "保留 zashboard" || no "zashboard 丢了"
 # 注意：grep -vc 无匹配时 exit=1，别用 || echo 0（会输出两行把 -eq 搞崩）
-DB_OTHER=$(ls "$DBDIR" 2>/dev/null | grep -v zashboard | wc -l | tr -d ' ')
+DB_OTHER=$(find "$DBDIR" -maxdepth 1 -type f ! -name zashboard.tar.gz 2>/dev/null | wc -l | tr -d ' ')
 [ "${DB_OTHER:-0}" -eq 0 ] && ok "无其他面板包" || no "还有 ${DB_OTHER} 个非 zashboard 面板"
 
 # bin 里不该再有 mihomo/sing-box
@@ -326,6 +340,90 @@ DB_OTHER=$(ls "$DBDIR" 2>/dev/null | grep -v zashboard | wc -l | tr -d ' ')
 # workflow 改成每日
 grep -q 'cron: "0 4 \* \* \*"' "$(dirname "$0")/.github/workflows/sync.yml" \
     && ok "内核同步为每日" || no "内核同步不是每日"
+
+# ---------- 12. 下载地址 / 完整性 / 原子替换 ----------
+sec "12. 下载地址、校验与原子替换"
+
+I="$(dirname "$0")/install.sh"
+REL_BASE_TEST="https://mirror/https://github.com/o/r/releases/download"
+TAG_TEST="v0.1.0-r43"
+CONCORD_ARCH_TEST="aarch64_generic"
+unset CONCORD_RELEASE
+REL_BASE="$REL_BASE_TEST"; TAG="$TAG_TEST"; CONCORD_ARCH="$CONCORD_ARCH_TEST"
+# 直接执行 install.sh 里的真实赋值行
+eval "$(grep '^CONCORD_RELEASE=' "$I")"
+case "$CONCORD_RELEASE" in
+*"/releases/download/latest/download/"*)
+    no "install.sh 拼出了 404 的双 download 地址" "$CONCORD_RELEASE" ;;
+*"/releases/download/$TAG_TEST/concord-$CONCORD_ARCH_TEST.gz")
+    ok "install.sh 钉住具体 tag" ;;
+*)
+    no "install.sh 的 release 地址不合预期" "$CONCORD_RELEASE" ;;
+esac
+
+# 再跑一遍 task_cmd 里真实的改写逻辑：结果只能有一个 download/
+awk '/case "\$custcorelink" in/,/;;/' "$SRC/menus/task_cmd.sh" > "$SANDBOX/fixurl.sh"
+echo 'esac' >> "$SANDBOX/fixurl.sh"
+FIXED=$(custcorelink="$CONCORD_RELEASE"; setconfig() { :; }; . "$SANDBOX/fixurl.sh"; printf '%s' "$custcorelink")
+case "$FIXED" in
+*"/releases/latest/download/"*"/download/"*)
+    no "task_cmd 改写后仍指向 404 路径" "$FIXED" ;;
+*"/releases/latest/download/concord-$CONCORD_ARCH_TEST.gz")
+    ok "task_cmd 改写为 latest 路径" ;;
+*)
+    no "task_cmd 改写结果异常" "$FIXED" ;;
+esac
+
+has "install.sh 校验 sha256" "$(cat "$I")" 'sha256sum'
+has "install.sh 缺 curl 时用 wget" "$(cat "$I")" 'wget -q -O -'
+has "内核先写 .new 再原子替换" "$(cat "$SRC/libs/core_tools.sh")" 'CrashCore.raw.new'
+has "内核下载强制校验证书" "$(cat "$SRC/libs/core_tools.sh")" 'skipceroff'
+has "内核下载校验 sha256" "$(cat "$SRC/libs/core_tools.sh")" 'core.sha'
+has "内核版本用指纹而非 tag" "$(cat "$SRC/libs/core_tools.sh")" 'core-fingerprint'
+
+# set_cfg 必须能原样写入带 & 和 | 的值（URL 查询串）
+awk '/^set_cfg\(\)/,/^}/' "$I" > "$SANDBOX/setcfg.sh"
+: > "$SANDBOX/setcfg.cfg"
+( CFG="$SANDBOX/setcfg.cfg"; . "$SANDBOX/setcfg.sh"; set_cfg core_v 'a&b|c' )
+eq "set_cfg 保留 & 和 |" "$(cat "$SANDBOX/setcfg.cfg")" 'core_v=a&b|c'
+( CFG="$SANDBOX/setcfg.cfg"; . "$SANDBOX/setcfg.sh"; set_cfg core_v 'changed' )
+eq "set_cfg 覆盖旧值" "$(cat "$SANDBOX/setcfg.cfg")" 'core_v=changed'
+
+# ---------- 13. fetch() 的 sha256 校验 ----------
+sec "13. fetch() 校验下载"
+
+if command -v python3 >/dev/null 2>&1; then
+    ROOT="$SANDBOX/http"; D="$ROOT/o/r/releases/download/v1"; mkdir -p "$D"
+    printf 'payload' > "$D/good.bin"
+    printf 'payload' > "$D/bad.bin"
+    printf 'nohash' > "$D/nohash.bin"
+    ( cd "$D" && sha256sum good.bin > good.bin.sha256 )
+    printf '%s  bad.bin\n' 0000000000000000000000000000000000000000000000000000000000000000 > "$D/bad.bin.sha256"
+    PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null)
+    [ -n "$PORT" ] || PORT=18777
+    ( cd "$ROOT" && exec python3 -m http.server "$PORT" >/dev/null 2>&1 ) &
+    SRV=$!
+    sleep 1
+    # 抽真函数（dl_text … fetch），不复制逻辑
+    awk '/^dl_text\(\)/{f=1} f{print} /^fetch\(\)/{g=1} g&&/^}$/{exit}' "$I" > "$SANDBOX/fetch.sh"
+    run_fetch() {
+        ( MIRRORS="http://127.0.0.1:$PORT"; REPO=o/r; TAG=v1
+          info() { :; }; warn() { :; }; die() { return 1; }
+          . "$SANDBOX/fetch.sh"
+          fetch "$1" "$2" )
+    }
+    if run_fetch good.bin "$SANDBOX/dl-good"; then
+        eq "校验通过则接受" "$(cat "$SANDBOX/dl-good" 2>/dev/null)" "payload"
+    else
+        no "合法下载被判失败"
+    fi
+    run_fetch bad.bin "$SANDBOX/dl-bad" && no "sha256 不符仍被接受" || ok "sha256 不符被拒绝"
+    run_fetch nohash.bin "$SANDBOX/dl-nohash" && no "缺校验和仍被接受" || ok "缺校验和被拒绝"
+    kill "$SRV" 2>/dev/null
+    wait "$SRV" 2>/dev/null
+else
+    ok "跳过：没有 python3，起不了本地 http 服务"
+fi
 
 # ---------- 汇总 ----------
 printf '\n\033[36m== 汇总 ==\033[0m\n'

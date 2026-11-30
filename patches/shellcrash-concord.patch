@@ -652,10 +652,10 @@ index 81a45e8..20a1d40 100644
 +format=yaml
  core_config="$CRASHDIR/${format}s/config.$format"
 diff --git a/scripts/libs/core_tools.sh b/scripts/libs/core_tools.sh
-index 684ca55..039e786 100644
+index 684ca55..d1b50b6 100644
 --- a/scripts/libs/core_tools.sh
 +++ b/scripts/libs/core_tools.sh
-@@ -41,19 +41,24 @@ core_find(){
+@@ -41,19 +41,28 @@ core_find(){
      if [ ! -f "$TMPDIR"/CrashCore ];then
          [ -n "$(find "$CRASHDIR"/CrashCore.* $find_para 2>/dev/null)" ] && [ "$CRASHDIR" != "$BINDIR" ] &&
              mv -f "$CRASHDIR"/CrashCore.* "$BINDIR"/
@@ -678,14 +678,128 @@ index 684ca55..039e786 100644
 +    # 按二进制的实际能力判定内核类型，不依赖配置里的 $crashcore——
 +    # 配置可能与实际内核不符（例如首次安装的兜底值是 meta，而下载的却是 concord）。
 +    if "$TMPDIR"/core_new run -h 2>&1 | grep -qi 'concord'; then
-+        # Concord (Rust)：没有 -v，也没有 -t 的帮助输出，版本来自配置里的 concord_v。
++        # Concord (Rust)：没有 -v，也没有 -t 的帮助输出，二进制自己报不出装的是哪一版。
++        # 版本只能由调用方告知：update_core 从 core-version 取到 crash_v_new，
++        # 菜单更新则直接读 release。优先用本轮确定的 crash_v_new，其次才是配置里
++        # 的 concord_v —— 后者是上一次安装留下的，拿它回写会把 core_v 写回旧版本，
++        # 于是"已是最新"永远成立、自动更新再也不触发。
 +        # 数据目录必须独立，否则 concord 会往 $BINDIR 里写自己的 config.yaml。
-+        v="${concord_v:-0.1.0}"
++        v="${crash_v_new:-${concord_v:-0.1.0}}"
 +        COMMAND='"$TMPDIR/CrashCore run -c $TMPDIR/config.yaml -d $TMPDIR/concord-home"'
 +    elif "$TMPDIR"/core_new -h 2>&1 | grep -q '\-t';then
          v=$("$TMPDIR"/core_new -v 2>/dev/null | head -n 1 | sed 's/ linux.*//;s/.* //')
          COMMAND='"$TMPDIR/CrashCore -d $BINDIR -f $TMPDIR/config.yaml"'
      fi
+@@ -61,22 +70,33 @@ core_check(){
+         rm -rf "$1" "$TMPDIR"/core_new
+         return 2
+     else
+-        rm -f "$BINDIR"/CrashCore.tar.gz "$BINDIR"/CrashCore.gz "$BINDIR"/CrashCore.upx "$BINDIR"/CrashCore.raw
++        # 先写 .new 再 rename：原来是先 rm 掉旧内核再 mv，midway 失败就没有内核了
++        case "$zip_type" in
++        upx)  _keep=CrashCore.upx ;;
++        '')   _keep='' ;;
++        *)    _keep="CrashCore.$zip_type" ;;
++        esac
+         if [ "$zip_type" = 'upx' ];then
+-            mv -f "$1" "$BINDIR/CrashCore.upx"
++            mv -f "$1" "$BINDIR/$_keep.new" && mv -f "$BINDIR/$_keep.new" "$BINDIR/$_keep" || return 2
+             rm -f "$TMPDIR"/core_new
+-            ln -sf "$BINDIR/CrashCore.upx" "$TMPDIR/CrashCore"
++            ln -sf "$BINDIR/$_keep" "$TMPDIR/CrashCore"
+         elif store_raw_worth_it "$(wc -c < "$TMPDIR/core_new")" ;then
++            mv -f "$TMPDIR/core_new" "$BINDIR/CrashCore.raw.new" && mv -f "$BINDIR/CrashCore.raw.new" "$BINDIR/CrashCore.raw" || return 2
++            _keep=CrashCore.raw
+             rm -f "$1"
+-            mv -f "$TMPDIR/core_new" "$BINDIR/CrashCore.raw"
+             ln -sf "$BINDIR/CrashCore.raw" "$TMPDIR/CrashCore"
+         elif [ -z "$zip_type" ];then
+-            gzip -c "$TMPDIR/core_new" > "$BINDIR/CrashCore.gz"
++            gzip -c "$TMPDIR/core_new" > "$BINDIR/CrashCore.gz.new" && mv -f "$BINDIR/CrashCore.gz.new" "$BINDIR/CrashCore.gz" || return 2
++            _keep=CrashCore.gz
+             mv -f "$TMPDIR/core_new" "$TMPDIR/CrashCore"
+         else
+-            mv -f "$1" "$BINDIR/CrashCore.$zip_type"
++            mv -f "$1" "$BINDIR/$_keep.new" && mv -f "$BINDIR/$_keep.new" "$BINDIR/$_keep" || return 2
+             mv -f "$TMPDIR/core_new" "$TMPDIR/CrashCore"
+         fi
++        # 落盘成功后再清掉别的形态，避免两三个内核副本同时占空间
++        for _f in CrashCore.tar.gz CrashCore.gz CrashCore.upx CrashCore.raw; do
++            [ "$_f" = "$_keep" ] || rm -f "$BINDIR/$_f"
++        done
+         core_v="$v"
+         setconfig COMMAND "$COMMAND" "$CRASHDIR"/configs/command.env && . "$CRASHDIR"/configs/command.env
+         setconfig crashcore "$crashcore"
+@@ -88,24 +108,63 @@ core_check(){
+ core_webget(){
+     . "$CRASHDIR"/libs/web_get_bin.sh
+     . "$CRASHDIR"/libs/check_target.sh
++    # concord 的二进制报不出自己的版本（run -h 只说 session token missing），
++    # core_check 只能靠变量回写 core_v。这个变量必须在下载前定好，否则会拿
++    # 上一次安装残留的 concord_v 当版本号——菜单更新和定时任务两条路径都走这里，
++    # 所以统一在这一层取，不要指望调用方各自记得设。
++    # 取指纹而不是 tag：同一个 tag 下 CI 会重发资产，只比 tag 会判定"已是最新"。
++    if [ -z "${crash_v_new:-}" ] && echo "$crashcore" | grep -qi 'concord'; then
++        webget "$TMPDIR/concord_corever" "$rel/core-fingerprint" echooff '' skipceroff
++        crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
++        if [ -z "$crash_v_new" ]; then # 老 release 没有指纹资产，退回 tag
++            webget "$TMPDIR/concord_corever" "$rel/core-version" echooff '' skipceroff
++            crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
++        fi
++        rm -f "$TMPDIR/concord_corever"
++    fi
++    _rc=0
+     if [ -z "$custcorelink" ];then
+         [ -z "$zip_type" ] && zip_type='tar.gz'
+         #若环境适合裸存(见store_raw_worth_it，按典型核心~45M估算)，避免下载upx，改取tar.gz的裸二进制
+         [ "$zip_type" = 'upx' ] && store_raw_worth_it 47185920 && zip_type='tar.gz'
+-        get_bin "$TMPDIR/Coretmp.$zip_type" "bin/$crashcore/${target}-linux-${cpucore}.$zip_type"
++        get_bin "$TMPDIR/Coretmp.$zip_type" "bin/$crashcore/${target}-linux-${cpucore}.$zip_type" || _rc=1
+     else
+         case "$custcorelink" in
+             *.tar.gz) zip_type="tar.gz" ;;
+             *.gz)     zip_type="gz" ;;
+             *.upx)    zip_type="upx" ;;
+         esac
+-        [ -n "$zip_type" ] && webget "$TMPDIR/Coretmp.$zip_type" "$custcorelink"
++        # 第五个参数 skipceroff = 不跳过证书校验（webget 默认是 -k，root 跑的东西不能这样）
++        if [ -n "$zip_type" ]; then
++            webget "$TMPDIR/Coretmp.$zip_type" "$custcorelink" '' '' skipceroff || _rc=1
++        else
++            _rc=1
++        fi
+     fi
+-    #校验内核
+-    if [ "$?" = 0 ];then
+-        core_check "$TMPDIR/Coretmp.$zip_type"
+-    else
++    if [ "$_rc" != 0 ]; then
+         rm -f "$TMPDIR/Coretmp.$zip_type"
+         return 1
+     fi
++    # 资产校验：release 里每个 .gz 都配了 .sha256。拿不到校验和（自定义链接）时放行，
++    # 拿得到就必须对得上——下载来的二进制是要以 root 执行的。
++    case "$custcorelink" in
++    *concord*)
++        if command -v sha256sum >/dev/null 2>&1; then
++            if webget "$TMPDIR/core.sha" "$custcorelink.sha256" echooff '' skipceroff; then
++                _want=$(cut -d' ' -f1 "$TMPDIR/core.sha" 2>/dev/null | head -1)
++                _got=$(sha256sum "$TMPDIR/Coretmp.$zip_type" | cut -d' ' -f1)
++                rm -f "$TMPDIR/core.sha"
++                [ "$_want" = "$_got" ] || {
++                    command -v logger >/dev/null 2>&1 && logger "内核 sha256 不符（期望 $_want 实际 $_got），拒绝安装" 31
++                    rm -f "$TMPDIR/Coretmp.$zip_type"
++                    return 1
++                }
++            else
++                command -v logger >/dev/null 2>&1 && logger "取不到内核 sha256，跳过校验（$custcorelink）" 33
++            fi
++        fi
++        ;;
++    esac
++    #校验内核
++    core_check "$TMPDIR/Coretmp.$zip_type"
+ }
 diff --git a/scripts/libs/meta_listeners.sh b/a/scripts/libs/meta_listeners.sh
 deleted file mode 100644
 index cf9d5b6..0000000
@@ -722,7 +836,7 @@ index cf9d5b6..0000000
 -}
 \ No newline at end of file
 diff --git a/scripts/libs/web_get_bin.sh b/scripts/libs/web_get_bin.sh
-index d434b67..82a4831 100644
+index d434b67..7e29386 100644
 --- a/scripts/libs/web_get_bin.sh
 +++ b/scripts/libs/web_get_bin.sh
 @@ -1,6 +1,18 @@
@@ -751,7 +865,7 @@ index d434b67..82a4831 100644
 +    elif echo "$crashcore$custcorelink" | grep -qi 'concord'; then
 +        # 脚本包和版本号走 release（每日随内核一起发），其余静态资源走 jsDelivr
 +        case "$2" in
-+        ShellCrash.tar.gz | version | core-version | zashboard.tar.gz)
++        ShellCrash.tar.gz | version | core-version | core-fingerprint | zashboard.tar.gz)
 +            # 这几个都躺在 release 里，不在仓库里——走 jsDelivr 会 404
 +            bin_url="$rel/$(echo "$2" | sed 's|.*/||')" ;;
 +        bin/* | public/* | rules/*)  bin_url="$update_url/ShellCrash/$2" ;;
@@ -2502,10 +2616,10 @@ index 26aa5b9..0000000
 -    echo '{ "tag": "'"$tag"'", "type": "urltest", "tolerance": 100, "providers": ["'"$tag"'"], "include": ".*" },' >>"$TMPDIR"/providers/outbounds_add.json
 -}
 diff --git a/scripts/menus/task_cmd.sh b/scripts/menus/task_cmd.sh
-index 0b1982e..0c41bad 100644
+index 0b1982e..6cb4413 100644
 --- a/scripts/menus/task_cmd.sh
 +++ b/scripts/menus/task_cmd.sh
-@@ -33,8 +33,19 @@ check_update(){ #检查更新工具
+@@ -33,8 +33,35 @@ check_update(){ #检查更新工具
  }
  update_core(){ #自动更新内核
      #检查版本
@@ -2513,13 +2627,29 @@ index 0b1982e..0c41bad 100644
 -    crash_v_new=$(eval echo \$${crashcore}_v)
 +    if echo "$crashcore" | grep -qi 'concord'; then
 +        # concord 不在上游 bin/version 里，那个表只有 mihomo/sing-box 的版本。
-+        # 内核版本改从本仓库 release 的 core-version asset 取（sync.yml 每次发布时写入）。
-+        webget "$TMPDIR/concord_corever" "$rel/core-version" echooff
++        # 内核版本改从本仓库 release 的 core-fingerprint 取：它是 tag+资产摘要，
++        # 同一个 tag 被重发（CI --clobber）时也能看出来。老 release 没有这个资产，
++        # 退回 core-version。
++        webget "$TMPDIR/concord_corever" "$rel/core-fingerprint" echooff '' skipceroff
 +        crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
++        if [ -z "$crash_v_new" ]; then
++            webget "$TMPDIR/concord_corever" "$rel/core-version" echooff '' skipceroff
++            crash_v_new=$(head -1 "$TMPDIR/concord_corever" 2>/dev/null)
++        fi
 +        rm -f "$TMPDIR/concord_corever"
 +        # core_check 用 ${concord_v:-0.1.0} 回写 core_v，不先塞进去版本号会被写成 0.1.0，
 +        # 明天又判成"有新版本"，形成每天重下一遍 12MB 的死循环。
 +        [ -n "$crash_v_new" ] && concord_v="$crash_v_new"
++        # custcorelink 是 install.sh 写在配置里的完整下载地址，默认钉死"安装时那个 tag"。
++        # 时间一长它就指向旧版本，而 core_v 已被 core-version 更新到最新：
++        # 要么判定"已是最新"永不更新，要么天天重下同一份旧内核。
++        # 下载前统一把 /releases/download/<tag>/ 纠正成 /releases/latest/download/。
++        case "$custcorelink" in
++        *"/releases/download/"*)
++            custcorelink=$(printf '%s' "$custcorelink" | sed 's#/releases/download/[^/]*/#/releases/latest/download/#')
++            setconfig custcorelink "$custcorelink"
++            ;;
++        esac
 +    else
 +        check_update bin/version
 +        crash_v_new=$(eval echo \$${crashcore}_v)
@@ -2590,7 +2720,7 @@ index 9346053..ba17934 100644
      #预下载GeoIP数据库
      grep -qEi 'GEOIP,CN' "$CRASHDIR"/yamls/config.yaml && ! grep -Eq '^[[:space:]]*geodata-mode:' "$CRASHDIR"/yamls/*.yaml && check_geo Country.mmdb cn_mini.mmdb
 diff --git a/scripts/starts/clash_modify.sh b/scripts/starts/clash_modify.sh
-index dcf4cb9..e58bdb0 100644
+index dcf4cb9..2c53ca2 100644
 --- a/scripts/starts/clash_modify.sh
 +++ b/scripts/starts/clash_modify.sh
 @@ -2,12 +2,18 @@
@@ -2638,22 +2768,7 @@ index dcf4cb9..e58bdb0 100644
  secret: $secret
  $tun
  $exper
-@@ -152,6 +165,14 @@ split_and_customize_yaml_parts() {
-     #跳过本地tls证书验证
-     [ "$skip_cert" != "OFF" ] && sed -i 's/skip-cert-verify: false/skip-cert-verify: true/' "$TMPDIR"/proxies.yaml ||
-         sed -i 's/skip-cert-verify: true/skip-cert-verify: false/' "$TMPDIR"/proxies.yaml
-+    # 给每个节点开 TFO：省掉一次 TCP 握手往返（湛江→香港约 33ms）。
-+    # 订阅里全是 flow style 的 `- {name: ..., type: ...}`，在 `{` 后面插一项即可；
-+    # 已经写了 tfo 的节点不动，免得出现重复 key。
-+    if grep -q '^\s*- {' "$TMPDIR"/proxies.yaml 2>/dev/null; then
-+        awk '{ if ($0 ~ /tfo:/ || $0 !~ /^[[:space:]]*- \{/) print $0; else { sub(/\{/, "{tfo: true, "); print $0 } }' \
-+            "$TMPDIR"/proxies.yaml >"$TMPDIR"/proxies.yaml.new &&
-+            mv -f "$TMPDIR"/proxies.yaml.new "$TMPDIR"/proxies.yaml
-+    fi
-     #插入自定义策略组
-     sed -i "/#自定义策略组开始/,/#自定义策略组结束/d" "$TMPDIR"/proxy-groups.yaml
-     sed -i "/#自定义策略组/d" "$TMPDIR"/proxy-groups.yaml
-@@ -206,11 +227,7 @@ split_and_customize_yaml_parts() {
+@@ -206,11 +219,7 @@ split_and_customize_yaml_parts() {
  }
  
  add_custom_inbounds_and_rules() {
@@ -2666,7 +2781,7 @@ index dcf4cb9..e58bdb0 100644
      #节点绕过功能支持
      sed -i "/#节点绕过/d" "$TMPDIR"/rules.yaml
      [ "$proxies_bypass" = "ON" ] && {
-@@ -283,9 +300,20 @@ merger_yaml() {
+@@ -283,9 +292,20 @@ merger_yaml() {
  
  test_yaml() {
      #测试自定义配置文件
