@@ -82,12 +82,26 @@ jobs:
             mkdir -p x
             tar xzf nikki.ipk -C x
             tar xzf x/data.tar.gz -C x
-            core=$(find x -type f -name concord | head -1)
+            # 上游 r43 起内核不再以裸文件发布，而是 gzip 压在
+            # usr/libexec/nikkic/concord.gz；两种形态都认，避免发版结构一变就断。
+            core=$(find x -type f \( -name concord -o -name 'concord.gz' \) | head -1)
             test -n "$core" || { echo "concord not found for $arch"; find x -type f | head -20; exit 1; }
+            case "$core" in
+              *.gz) gunzip -c "$core" > concord.bin; core=concord.bin ;;
+            esac
 
-            # 只需静态链接：nilkkic 各架构产物都是 musl static
+            # r43 起从静态链接改成 musl 动态链接（只 NEEDED libc.so）。
+            # OpenWrt 本身就是 musl + libc.so，所以照常可用；这里只做记录，
+            # 不再因为没有 "statically linked" 字样就判失败。
             file "$core"
-            file "$core" | grep -q 'statically linked' || { echo "$arch not static"; exit 1; }
+            if file "$core" | grep -q 'statically linked'; then
+              echo "$arch: static"
+            elif file "$core" | grep -q 'dynamically linked'; then
+              file "$core" | grep -q 'musl' || { echo "$arch: dynamic but not musl"; exit 1; }
+              echo "$arch: dynamic musl (needs /lib/ld-musl-$arch.so.1 on target)"
+            else
+              echo "$arch: unknown link type"; exit 1
+            fi
 
             case "$arch" in
               aarch64*) file "$core" | grep -q 'ARM aarch64' || { echo "$arch not aarch64"; exit 1; } ;;
