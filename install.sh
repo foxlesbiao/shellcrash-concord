@@ -250,7 +250,16 @@ if [ -n "$REQ_TAG" ]; then
 fi
 # 必须用探测选中的镜像，不能写死 github.com —— 路由器直连不通，
 # 定时任务 update_core 会拿这个 URL 去下载，直连就永远失败。
-CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/$TAG/concord-$CONCORD_ARCH.gz}"
+#
+# 默认走 latest 而不是钉住 $TAG：custcorelink 会被写进配置，update_core 天天
+# 拿它下载。钉死版本的话，脚本第一次装的 r31 会一直下 r31，而 core_v 又被
+# core-version 更新成 r43 —— 于是"已经是最新"永远成立，自动更新彻底失效。
+# 只有用户显式要某个版本（REQ_TAG）时才钉死。
+if [ -n "$REQ_TAG" ]; then
+    CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/$TAG/concord-$CONCORD_ARCH.gz}"
+else
+    CONCORD_RELEASE="${CONCORD_RELEASE:-$REL_BASE/latest/download/concord-$CONCORD_ARCH.gz}"
+fi
 
 # ---------- 拉取改过的脚本 ----------
 WORK="/tmp/scc.$$"; mkdir -p "$WORK"

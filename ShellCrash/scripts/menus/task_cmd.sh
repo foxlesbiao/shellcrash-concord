@@ -42,6 +42,16 @@ update_core(){ #自动更新内核
         # core_check 用 ${concord_v:-0.1.0} 回写 core_v，不先塞进去版本号会被写成 0.1.0，
         # 明天又判成"有新版本"，形成每天重下一遍 12MB 的死循环。
         [ -n "$crash_v_new" ] && concord_v="$crash_v_new"
+        # custcorelink 是 install.sh 写在配置里的完整下载地址，默认钉死"安装时那个 tag"。
+        # 时间一长它就指向旧版本，而 core_v 已被 core-version 更新到最新：
+        # 要么判定"已是最新"永不更新，要么天天重下同一份旧内核。
+        # 下载前统一把 /releases/download/<tag>/ 纠正成 /releases/latest/download/。
+        case "$custcorelink" in
+        *"/releases/download/"*)
+            custcorelink=$(printf '%s' "$custcorelink" | sed 's#/releases/download/[^/]*/#/releases/latest/download/#')
+            setconfig custcorelink "$custcorelink"
+            ;;
+        esac
     else
         check_update bin/version
         crash_v_new=$(eval echo \$${crashcore}_v)
