@@ -94,7 +94,7 @@ pick_sources() {
     _ts=$(date +%s)
     _first=""
     for _m in $MIRRORS "https://github.com"; do
-        _tag=$(dl_text "$_m/$REPO/releases/latest/download/core-version?t=$_ts" | head -1 | tr -d '[:space:]')
+        _tag=$(dl_text "$_m/$REPO/releases/latest/download/core-version?t=$_ts" | head -1 | sed 's/[[:space:]]//g')
         if [ -n "$_tag" ]; then
             printf '  %-46s 可用（%s）\n' "$(echo "$_m" | sed 's|https://||')" "$_tag"
             [ -z "$_first" ] && { _first="$_m"; _first_tag="$_tag"; }
@@ -107,7 +107,7 @@ pick_sources() {
     TAG=$_first_tag
     # core-version 只随上游 tag 变；同一个 tag 被重发（CI --clobber）时看不出来。
     # core-fingerprint = tag + 各架构资产的摘要，用来发现"二进制换了名字没换"。
-    FPRINT=$(dl_text "$_first/$REPO/releases/download/$TAG/core-fingerprint?t=$_ts" | head -1 | tr -d '[:space:]')
+    FPRINT=$(dl_text "$_first/$REPO/releases/download/$TAG/core-fingerprint?t=$_ts" | head -1 | sed 's/[[:space:]]//g')
     [ -n "$FPRINT" ] || FPRINT=$TAG
     info "下载源: $REL_BASE  版本: $TAG  指纹: $FPRINT"
 }
@@ -306,7 +306,7 @@ if [ -n "$REQ_TAG" ]; then
     *) die "版本号格式不对：$REQ_TAG（应形如 v0.1.0-r31）" ;;
     esac
     # 指纹必须跟着钉住的 tag 重新取，否则 core_v 会写成最新版的指纹
-    FPRINT=$(dl_text "$REL_BASE/$TAG/core-fingerprint?t=$(date +%s)" | head -1 | tr -d '[:space:]')
+    FPRINT=$(dl_text "$REL_BASE/$TAG/core-fingerprint?t=$(date +%s)" | head -1 | sed 's/[[:space:]]//g')
     [ -n "$FPRINT" ] || FPRINT=$TAG
 fi
 # 必须用探测选中的镜像，不能写死 github.com —— 路由器直连不通，

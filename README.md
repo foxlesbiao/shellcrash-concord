@@ -92,6 +92,8 @@ sh /tmp/cc.sh --bootstrap /mnt/sda1
 
 没有 `curl` 就用 `wget -q --no-check-certificate -O /tmp/cc.sh <同链接>`。
 
+> 镜像会缓存 `raw` 文件：如果脚本行为和你预期的不一致，把 URL 里的 `main` 换成具体 commit 再下一次。
+
 它会下载 ShellCrash 完整包、解包、跑初始化（建开机自启和 `mm` 别名）、换上 concord 内核、启动服务。**不需要先装官方 ShellCrash** —— 那一步是多余的，本仓库发的包就是完整版。
 
 装完敲 `mm` 进菜单配订阅。
