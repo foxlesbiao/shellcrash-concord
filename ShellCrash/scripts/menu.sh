@@ -139,8 +139,11 @@ ckstatus() {
     # 检查新手引导
     if [ -z "$userguide" ]; then
         userguide=1
-        . "$CRASHDIR"/menus/userguide.sh && userguide
+        # 先落盘再引导：引导里"导入订阅 → 生成配置 → 是否重启服务"这条链路
+        # 会直接 exit（providers_clash.sh），下载失败也会 exit（starts/core_config.sh）。
+        # 原来等引导跑完才写标记，进程一 exit 标记就丢了，下次 mm 又从头引导一遍。
         setconfig userguide 1
+        . "$CRASHDIR"/menus/userguide.sh && userguide
         . "$CRASHDIR"/configs/ShellCrash.cfg
     fi
 

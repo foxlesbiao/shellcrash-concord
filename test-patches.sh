@@ -425,6 +425,24 @@ else
     ok "跳过：没有 python3，起不了本地 http 服务"
 fi
 
+# ---------- 14. 新手引导：中途 exit 也要留下"已引导"标记 ----------
+sec "14. 新手引导标记"
+
+awk '/^    if \[ -z "\$userguide" \]; then$/,/^    fi$/' "$SRC/menu.sh" > "$SANDBOX/guide_block.sh"
+[ -s "$SANDBOX/guide_block.sh" ] && ok "提取到 menu.sh 的引导分支" || no "menu.sh 里找不到引导分支"
+
+mkdir -p "$SANDBOX/gd/configs" "$SANDBOX/gd/menus"
+printf 'userguide(){ exit 7; }\n' > "$SANDBOX/gd/menus/userguide.sh"
+: > "$SANDBOX/gd/configs/ShellCrash.cfg"
+# 引导里导入配置后选"重启服务"会直接 exit（providers_clash.sh），模拟这个场景
+( CRASHDIR="$SANDBOX/gd"
+  setconfig() { sed -i "/^${1}=.*/d" "$CRASHDIR/configs/ShellCrash.cfg"; printf '%s=%s\n' "$1" "$2" >>"$CRASHDIR/configs/ShellCrash.cfg"; }
+  . "$SANDBOX/guide_block.sh" ) >/dev/null 2>&1
+RC=$?
+eq "引导中途 exit 时进程确实退出（复现原场景）" "$RC" "7"
+eq "exit 之后 userguide 已写入" "$(grep -c '^userguide=1' "$SANDBOX/gd/configs/ShellCrash.cfg" 2>/dev/null)" "1"
+
+
 # ---------- 汇总 ----------
 printf '\n\033[36m== 汇总 ==\033[0m\n'
 printf '  PASS %s   FAIL %s\n' "$PASS" "$FAIL"

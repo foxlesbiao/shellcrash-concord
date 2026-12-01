@@ -894,7 +894,7 @@ index d434b67..7e29386 100644
          bin_url="$update_url/$2"
      fi
 diff --git a/scripts/menu.sh b/scripts/menu.sh
-index a685d35..a2ee364 100644
+index a685d35..aac9643 100644
 --- a/scripts/menu.sh
 +++ b/scripts/menu.sh
 @@ -105,6 +105,10 @@ ckstatus() {
@@ -908,7 +908,7 @@ index a685d35..a2ee364 100644
      else
          dbdir="$CRASHDIR"/ui
          hostdir=":$db_port/ui"
-@@ -127,7 +131,8 @@ ckstatus() {
+@@ -127,15 +131,19 @@ ckstatus() {
          # 检测系统端口占用
          checkport
      fi
@@ -918,7 +918,19 @@ index a685d35..a2ee364 100644
      # [ "$firewall_area" = 5 ] && corename='转发'
      [ -f "$TMPDIR"/debug.log -o -f "$CRASHDIR"/debug.log -a -n "$PID" ] && auto="\033[33m$MENU_AUTOSTART_DEBUG\033[0m"
  
-@@ -156,7 +161,6 @@ ckstatus() {
+     # 检查新手引导
+     if [ -z "$userguide" ]; then
+         userguide=1
+-        . "$CRASHDIR"/menus/userguide.sh && userguide
++        # 先落盘再引导：引导里"导入订阅 → 生成配置 → 是否重启服务"这条链路
++        # 会直接 exit（providers_clash.sh），下载失败也会 exit（starts/core_config.sh）。
++        # 原来等引导跑完才写标记，进程一 exit 标记就丢了，下次 mm 又从头引导一遍。
+         setconfig userguide 1
++        . "$CRASHDIR"/menus/userguide.sh && userguide
+         . "$CRASHDIR"/configs/ShellCrash.cfg
+     fi
+ 
+@@ -156,7 +164,6 @@ ckstatus() {
              . "$CRASHDIR"/libs/core_tools.sh && core_check "$tmp_file"
              if [ "$?" = 0 ] && [ -n "$crashcore" ]; then
                  msg_alert "\033[32m$MENU_CORE_LOADED_OK\033[0m"
@@ -926,7 +938,7 @@ index a685d35..a2ee364 100644
              else
                  rm -rf "$tmp_file"
                  msg_alert "\033[33m$MENU_CORE_LOADED_BAD\033[0m" \
-@@ -193,8 +197,8 @@ ckstatus() {
+@@ -193,8 +200,8 @@ ckstatus() {
          [ "$res" = 1 ] && unset disoverride && setconfig disoverride
      }
  
@@ -937,7 +949,7 @@ index a685d35..a2ee364 100644
      separator_line "-"
      content_line "$corename$run\t  $auto"
      if [ -n "$PID" ]; then
-@@ -311,7 +315,7 @@ case "$1" in
+@@ -311,7 +318,7 @@ case "$1" in
  -d)
      shtype=sh && [ -n "$(ls -l /bin/sh | grep -o dash)" ] && shtype=bash
      comp_box "$MENU_TEST_RUNNING_1" \
@@ -946,7 +958,7 @@ index a685d35..a2ee364 100644
      "$shtype" "$CRASHDIR"/start.sh debug >/dev/null 2>"$TMPDIR"/debug_sh_bug.log
      "$shtype" -x "$CRASHDIR"/start.sh debug >/dev/null 2>"$TMPDIR"/debug_sh.log
      cat "$TMPDIR"/debug_sh_bug.log | grep 'start\.sh' >"$TMPDIR"/sh_bug
-@@ -349,7 +353,7 @@ case "$1" in
+@@ -349,7 +356,7 @@ case "$1" in
      content_line "crash -s stop	$MENU_CLI_STOP"
      content_line "$CRASHDIR/start.sh init $MENU_CLI_BOOT_INIT"
      separator_line "-"
