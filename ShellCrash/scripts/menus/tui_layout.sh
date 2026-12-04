@@ -52,6 +52,15 @@ content_line() {
                }
 
                charWidth = 1
+               # tab 不是普通字符：终端把它展开到下一个 8 列制表位，按 1 列算会把
+               # 行长低估十几列，行尾的 \033[60G|| 就盖在正文上（版本号里那对
+               # "||" 就是边框吃掉了 "3ee"）。这里直接按制表位补空格。
+               if (r == "\t") {
+                   pad = 8 - ((currentDisplayWidth + wordWidth + 1) % 8)
+                   if (pad < 1) pad = 8
+                   for (k = 1; k <= pad; k++) { wordBuffer = wordBuffer " "; wordWidth++ }
+                   continue
+               }
                if (r <= "\177") { charWidth = 1 }
                else if (r >= "\340" && r <= "\357" && i+2 <= n) {
                    r = chars[i] chars[i+1] chars[i+2]

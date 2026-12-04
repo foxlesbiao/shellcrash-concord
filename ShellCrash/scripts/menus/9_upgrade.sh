@@ -118,6 +118,16 @@ checkupdate() {
     }
     if [ "$?" = "0" ]; then
         . "$TMPDIR"/version_new 2>/dev/null
+        # 菜单里"可更新到哪版"取 release 的 core-fingerprint，而不是配置里的 concord_v：
+        # 后者只在 install.sh 装机时写一次，之后内核升级不会动它，于是菜单永远
+        # 拿着装机那版当"新版本"，看起来像要降级（且永远不会消失）。指纹是 CI
+        # 每次发版按资产重算的，和 core_webget 的判定口径一致。
+        if echo "$crashcore" | grep -qi 'concord'; then
+            get_bin "$TMPDIR"/core_v_new core-fingerprint echooff &&
+                [ -s "$TMPDIR"/core_v_new ] &&
+                concord_v=$(head -1 "$TMPDIR"/core_v_new)
+            rm -f "$TMPDIR"/core_v_new
+        fi
     else
         content_line "\033[31m$UPG_CHECK_FAIL\033[0m"
         separator_line "="

@@ -443,6 +443,30 @@ eq "引导中途 exit 时进程确实退出（复现原场景）" "$RC" "7"
 eq "exit 之后 userguide 已写入" "$(grep -c '^userguide=1' "$SANDBOX/gd/configs/ShellCrash.cfg" 2>/dev/null)" "1"
 
 
+# ---------- 15. 菜单行宽：tab 必须按制表位算宽度 ----------
+sec "15. 菜单版式（tab 与边框）"
+
+# 原 bug：awk 把 tab 当 1 列，行长被低估十几列，\033[60G 画的右边框直接盖在
+# 版本号上（显示成 "v0.1.0-r43+d8||e0bd"）。这里直接渲染那一行看正文有没有被切断。
+. "$SRC/menus/tui_layout.sh"
+RENDER=$(content_line "2) 更新内核\t\t\033[33mv0.1.0-r49+05512d66\033[0m > \033[32mv0.1.0-r43+d83ee0bd\033[0m" |
+    sed 's/\x1b\[[0-9;]*m//g; s/\x1b\[[0-9]*G//g')
+echo "$RENDER" | grep -q 'v0.1.0-r43+d83ee0bd' && ok "tab 行渲染后版本号完整（边框没盖住正文）" ||
+    no "tab 行渲染后版本号被截断" "$RENDER"
+# tab 一旦漏到终端就是宽度算错的根源（终端按制表位展开，awk 按 1 列算）
+printf '%s' "$RENDER" | grep -q "$(printf '\t')" && no "渲染结果里还残留 tab" "$RENDER" ||
+    ok "tab 已展开成空格"
+echo "$RENDER" | grep -qv '|| *$' && no "渲染行缺少右边框" "$RENDER" || ok "每行都以右边框收尾"
+
+# ---------- 16. \"可更新版本号\"必须来自 release，不是装机时的旧配置 ----------
+sec "16. 更新菜单的版本来源"
+
+grep -q 'core-fingerprint' "$SRC/menus/9_upgrade.sh" &&
+    ok "9_upgrade 从 release 取 core-fingerprint" || no "9_upgrade 仍在读配置里的 concord_v"
+grep -q 'setconfig concord_v "\$core_v"' "$SRC/libs/core_tools.sh" &&
+    ok "core_check 同步 concord_v" || no "core_check 没有同步 concord_v"
+
+
 # ---------- 汇总 ----------
 printf '\n\033[36m== 汇总 ==\033[0m\n'
 printf '  PASS %s   FAIL %s\n' "$PASS" "$FAIL"

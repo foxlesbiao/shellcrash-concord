@@ -112,6 +112,10 @@ core_check(){
         setconfig COMMAND "$COMMAND" "$CRASHDIR"/configs/command.env && . "$CRASHDIR"/configs/command.env
         setconfig crashcore "$crashcore"
         setconfig core_v "$core_v"
+        # concord_v 是 install.sh 写的旧变量，9_upgrade 用它显示"可更新版本"。
+        # 内核一升级就落后于 core_v，两边同步掉，避免再次出现"已装 r49 却显示
+        # 可升级到 r43"。
+        setconfig concord_v "$core_v"
         setconfig custcorelink "$custcorelink"
         return 0
     fi
